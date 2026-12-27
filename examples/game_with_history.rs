@@ -40,9 +40,9 @@ fn main() {
             break;
         }
 
-        // Check for the 150-ply (75-move) no-capture rule
-        if game.halfmove_clock() >= 150 {
-            println!("\nDraw: 150 plies without a capture!");
+        // Check for the 100-ply (50-move) no-capture rule
+        if game.halfmove_clock() >= 100 {
+            println!("\nDraw: 100 plies without a capture!");
             break;
         }
     }

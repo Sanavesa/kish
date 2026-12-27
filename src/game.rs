@@ -63,7 +63,7 @@
 //!
 //! # Insufficient Progress (Rule 9.4)
 //!
-//! A draw is declared after 150 consecutive plies (75 full moves) without any
+//! A draw is declared after 100 consecutive plies (50 full moves) without any
 //! capture. This prevents indefinitely prolonged endgames.
 
 use rustc_hash::FxHashMap;
@@ -73,8 +73,8 @@ use crate::{Action, Board, GameStatus, Team};
 /// Number of half-moves (plies) without a capture before a draw is declared.
 ///
 /// Per Rule 9.4, a draw occurs after this many consecutive plies without capture.
-/// Set to 150 plies (75 full moves).
-const INSUFFICIENT_PROGRESS_THRESHOLD: u16 = 150;
+/// Set to 100 plies (50 full moves).
+const INSUFFICIENT_PROGRESS_THRESHOLD: u16 = 100;
 
 /// A full game with history tracking for proper draw detection.
 ///
@@ -185,7 +185,7 @@ impl Game {
     /// 2. Win by blocking the opponent
     /// 3. Draw by 1v1 (Rule 9.3)
     /// 4. Draw by threefold repetition (Rule 9.2)
-    /// 5. Draw by insufficient progress (Rule 9.4) - 150 plies without capture
+    /// 5. Draw by insufficient progress (Rule 9.4) - 100 plies without capture
     #[must_use]
     pub fn status(&self) -> GameStatus {
         // First check basic status (win/loss/1v1 draw)
@@ -625,7 +625,7 @@ mod tests {
     #[test]
     fn insufficient_progress_threshold_is_configurable() {
         // Verify the const is used correctly
-        assert_eq!(INSUFFICIENT_PROGRESS_THRESHOLD, 150);
+        assert_eq!(INSUFFICIENT_PROGRESS_THRESHOLD, 100);
     }
 
     #[test]

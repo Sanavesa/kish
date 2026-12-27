@@ -2,19 +2,28 @@
 
 ## Sources
 
-This document compiles rules from the following authoritative sources:
+This document compiles rules from the following sources, from most to least official. Where they disagree, the two federations (1 and 2) decide; see [Where the sources differ](#where-the-sources-differ).
 
-1. [Wikipedia - Turkish Draughts](https://en.wikipedia.org/wiki/Turkish_draughts)
-2. [FMJD (World Draughts Federation) - Turkish Draughts](https://www.fmjd.org/?p=turkish)
-3. [Ludoteka - Turkish Draughts Rules](https://www.ludoteka.com/games/turkish-draughts/rules)
-4. [Gambiter - Turkish Draughts](https://gambiter.com/checkers/Turkish_draughts.html)
-5. [MindSports - Dama (Turkish Draughts)](https://mindsports.nl/index.php/on-the-evolution-of-draughts-variants/draughts-variants/502-dama_t)
-6. [Checkers & Draughts Wiki - Dama](https://checkers.fandom.com/wiki/Dama)
-7. [PlayOK - Turkish Dama](https://www.playok.com/en/turkishdama/)
-8. [Bonaludo - Orthogonal Draughts](https://bonaludo.wordpress.com/2016/03/31/orthogonal-draughts-on-8x8-board-turkish-draughts-croda-and-dameo/)
-9. [Draughts.github.io - Turkish Draughts](https://draughts.github.io/turkish-draughts.html)
-10. [Grokipedia - Turkish Draughts](https://grokipedia.com/page/Turkish_draughts)
-11. [Turkish Dama Rules (Bektash Güldeste)](https://www.scribd.com/document/356142946/Turkish-Dama-dama-Oklu)
+1. TUDAF (Turkish Draughts Federation) - [Rules V4.0](https://turkdamasi.org.tr/wp-content/uploads/2022/11/Turkish_Checkers_Rules_Tudaf.pdf) and [2024 tournament rules](https://turkdamasi.org.tr/turk-damasi-turnuva-kurallari-2024/) (Turkish)
+2. FMJD (World Draughts Federation) - [Turkish Draughts](https://www.fmjd.org/?p=turkish), [rules PDF](https://www.fmjd.org/downloads/td/TD_eng.pdf)
+3. [MindSports - Dama (Turkish Draughts)](https://mindsports.nl/index.php/on-the-evolution-of-draughts-variants/draughts-variants/502-dama_t)
+4. [Wikipedia - Turkish Draughts](https://en.wikipedia.org/wiki/Turkish_draughts)
+5. [Ludoteka - Turkish Draughts Rules](https://www.ludoteka.com/games/turkish-draughts/rules)
+6. [PlayOK - Turkish Dama](https://www.playok.com/en/turkishdama/)
+7. [Bonaludo - Orthogonal Draughts](https://bonaludo.wordpress.com/2016/03/31/orthogonal-draughts-on-8x8-board-turkish-draughts-croda-and-dameo/)
+8. [Draughts.github.io - Turkish Draughts](https://draughts.github.io/turkish-draughts.html)
+9. [Turkish Dama Rules (Bektash Güldeste)](https://www.scribd.com/document/356142946/Turkish-Dama-dama-Oklu)
+10. [Gambiter - Turkish Draughts](https://gambiter.com/checkers/Turkish_draughts.html)
+11. [Checkers & Draughts Wiki - Dama](https://checkers.fandom.com/wiki/Dama)
+12. [Grokipedia - Turkish Draughts](https://grokipedia.com/page/Turkish_draughts)
+
+### Where the sources differ
+
+| Rule | This document | Other sources |
+|---|---|---|
+| Man reaching the back row while capturing (7.2) | Continues as a man, king afterwards (TUDAF, FMJD, MindSports) | King at once, even mid-capture (PlayOK, Bonaludo) |
+| King against a single man (9.3) | Draw (TUDAF, FMJD, Wikipedia, Ludoteka) | Win for the king (Bonaludo, Gambiter); MindSports counts it as a win when the king blocks the man |
+| No-capture limit (9.4) | 100 plies, this engine's choice | None (TUDAF, FMJD); 32 king moves (Ludoteka) |
 
 ---
 
@@ -229,13 +238,17 @@ The game is a **draw** under the following conditions:
 Both players agree to a draw.
 
 ### 9.2 Threefold Repetition
-The same position occurs **three times** with the same player to move. The positions do not need to be consecutive.
+The same position occurs **three times** with the same player to move. The positions do not need to be consecutive. (TUDAF V4.0, "The Draw".)
 
 ### 9.3 One Piece Each
 Both players have only **one piece remaining** each (regardless of whether they are men or kings) — unless the player to move can capture the opponent's last piece immediately, which wins (Section 8.1).
 
+TUDAF (V4.0, "The Draw") and the FMJD both state only that one piece each is a draw; neither addresses a pending capture, so that exception is this engine's reading.
+
 ### 9.4 Insufficient Progress (Optional/Tournament Rule)
-A draw is declared after **150 consecutive plies** (75 full moves) without any capture (only captures reset the count). This prevents indefinitely prolonged endgames.
+A draw is declared after **100 consecutive plies** (50 full moves) without any capture (only captures reset the count). This prevents indefinitely prolonged endgames.
+
+The number is this engine's choice: the TUDAF and FMJD rules set no move limit. TUDAF's [2024 tournament rules](https://turkdamasi.org.tr/turk-damasi-turnuva-kurallari-2024/) (3g, 4g) let the arbiter declare a draw when a game makes no progress.
 
 ### 9.5 Mutual Block
 Being blocked is only decided on a player's own turn: the player to move who has no legal move loses (Section 8.2), even if the opponent would also be blocked. A player whose opponent is blocked must still make a move, which may free the opponent.
