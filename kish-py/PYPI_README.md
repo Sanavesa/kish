@@ -1,8 +1,8 @@
 # kish
 
-A high-performance Turkish Draughts (Dama) engine with Python bindings.
+A fast engine for Turkish draughts, also called Dama or Turkish checkers. Written in Rust. Moves come in algebraic notation for display, and boards as raw bitboards for machine learning.
 
-Built with Rust and PyO3 for maximum speed. Designed for both **UI applications** (simple API with algebraic notation) and **machine learning** (fast bitboard access).
+You can [play against an AI built on it](https://kish.malali.me/) in your browser.
 
 ## Installation
 
@@ -29,7 +29,7 @@ print(f"Turn: {board.turn}")  # Turn: White
 
 # Get all legal moves
 actions = board.actions()
-print(f"Legal moves: {len(actions)}")  # Legal moves: 23
+print(f"Legal moves: {len(actions)}")  # Legal moves: 8
 
 # Make a move (returns new board - immutable)
 new_board = board.apply(actions[0])
@@ -47,7 +47,7 @@ else:
 
 ## Game with History (Draw Detection)
 
-Use `Game` for full game management with proper draw detection:
+`Game` keeps the move history, so it can undo moves and detect draws:
 
 ```python
 import kish
@@ -99,7 +99,7 @@ print(f"Kings: {[str(s) for s in board.kings()]}")
 
 ### Bitboard Access
 
-Fast access to raw bitboard representation for neural network input:
+Raw bitboards, for neural network input:
 
 ```python
 import kish
@@ -144,7 +144,7 @@ def to_bit_planes(board):
 
 # Faster version using numpy
 def to_bit_planes_fast(board):
-    """Optimized bit plane conversion."""
+    """Same result, without the Python loop."""
     w, b, k, turn = board.bitboards()
     planes = np.zeros((4, 64), dtype=np.float32)
     planes[0] = np.unpackbits(np.array([w], '>u8').view(np.uint8))[::-1]
@@ -204,12 +204,12 @@ board = kish.Board()
 
 # Count positions at depth (perft)
 nodes = board.perft(6)
-print(f"Positions at depth 6: {nodes}")  # ~450 million nodes/sec
+print(f"Positions at depth 6: {nodes}")  # ~800 million nodes/sec
 ```
 
 ## Examples
 
-The [`examples/`](https://github.com/sanavesa/kish/tree/master/kish-py/examples) directory contains runnable examples:
+The [`examples/`](https://github.com/sanavesa/kish/tree/master/kish-py/examples) directory has:
 
 - `basic_game.py` - Simple game loop
 - `custom_position.py` - Setting up custom board positions

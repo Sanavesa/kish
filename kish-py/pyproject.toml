@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "kish"
 version = "1.2.0"
-description = "A high-performance Turkish Draughts (Dama) engine"
+description = "A fast Turkish draughts (Dama, Turkish checkers) engine, written in Rust"
 readme = "PYPI_README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "sanavesa" }]
@@ -27,7 +27,7 @@ classifiers = [
     "Topic :: Games/Entertainment :: Board Games",
     "Typing :: Typed",
 ]
-keywords = ["checkers", "draughts", "dama", "turkish", "game", "board-game"]
+keywords = ["checkers", "draughts", "dama", "turkish-draughts", "turkish-checkers", "board-game", "bitboard"]
 
 [project.urls]
 Homepage = "https://github.com/Sanavesa/kish"

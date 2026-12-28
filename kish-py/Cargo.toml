@@ -3,11 +3,11 @@ name = "kish-py"
 version = "1.2.0"
 edition = "2021"
 authors = ["sanavesa"]
-description = "Python bindings for kish - A high-performance Turkish Draughts (Dama) engine"
+description = "Python bindings for kish, a fast Turkish draughts (Dama, Turkish checkers) engine"
 license = "Apache-2.0"
 repository = "https://github.com/Sanavesa/kish"
 readme = "PYPI_README.md"
-keywords = ["checkers", "draughts", "dama", "turkish", "python"]
+keywords = ["checkers", "draughts", "dama", "turkish-checkers", "python"]
 categories = ["games", "game-development", "api-bindings"]
 
 [lib]
