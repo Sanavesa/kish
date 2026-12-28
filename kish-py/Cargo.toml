@@ -1,6 +1,6 @@
 [package]
 name = "kish-py"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["sanavesa"]
 description = "Python bindings for kish, a fast Turkish draughts (Dama, Turkish checkers) engine"

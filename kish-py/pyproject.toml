@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "kish"
-version = "1.2.0"
+version = "1.2.1"
 description = "A fast Turkish draughts (Dama, Turkish checkers) engine, written in Rust"
 readme = "PYPI_README.md"
 license = { text = "Apache-2.0" }
