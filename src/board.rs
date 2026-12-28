@@ -258,14 +258,6 @@ impl Board {
         true
     }
 
-    /// Whether the side to move has any capture (used only for the one-piece-each
-    /// check, so the full move generator's cost is irrelevant).
-    fn can_capture_any(&self) -> bool {
-        self.actions()
-            .first()
-            .is_some_and(|action| action.is_capture(self.turn))
-    }
-
     /// Checks if any piece can make a simple 1-square move.
     const fn can_any_piece_move(
         &self,

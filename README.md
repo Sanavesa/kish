@@ -41,7 +41,7 @@ Turkish Draughts (Dama) is a variant of checkers with **orthogonal movement** (h
 
 - **Complete Rules** - Movement, captures, promotion, all draw conditions
 - **Bitboard Engine** - 64-bit representation for efficient computation
-- **~330M nodes/sec** - Optimized move generation and perft
+- **~900M nodes/sec** - Optimized move generation and perft
 - **Draw Detection** - Threefold repetition and the 100-ply no-capture rule
 - **Algebraic Notation** - Standard move notation support
 
@@ -153,29 +153,29 @@ Benchmarks run on AMD Ryzen 9 3900X with `RUSTFLAGS="-C target-cpu=native"`. See
 
 | Depth | Nodes | Time | Nodes/sec |
 |-------|------:|-----:|----------:|
-| 5 | 85,090 | 228 µs | 373M |
-| 6 | 931,312 | 2.7 ms | 341M |
-| 7 | 10,782,308 | 32.5 ms | 332M |
+| 5 | 85,090 | 82 µs | 1,040M |
+| 6 | 931,312 | 1.0 ms | 923M |
+| 7 | 10,782,308 | 11.8 ms | 913M |
 
 ### Scenario Benchmarks
 
 | Position | Depth | Time |
 |----------|------:|-----:|
-| Initial (pawns) | 6 | 2.7 ms |
-| King endgame (4v4) | 6 | 12.7 ms |
-| Mixed midgame | 6 | 2.5 ms |
-| Capture-heavy | 6 | 103 µs |
-| King chains | 8 | 13.6 ms |
+| Initial (pawns) | 6 | 1.0 ms |
+| King endgame (4v4) | 6 | 7.2 ms |
+| Mixed midgame | 6 | 1.5 ms |
+| Capture-heavy | 6 | 46 µs |
+| King chains | 8 | 8.0 ms |
 
 ### Micro-operations
 
 | Operation | Time |
 |-----------|-----:|
 | Generate moves (initial) | 37 ns |
-| Generate moves (midgame) | 31 ns |
-| Apply action | 2.2 ns |
-| Board rotation | 2.0 ns |
-| Check status | 37 ns |
+| Generate moves (midgame) | 34 ns |
+| Apply action | 2.0 ns |
+| Board rotation | 1.7 ns |
+| Check status | 1.1 ns |
 
 Run benchmarks yourself:
 

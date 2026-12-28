@@ -18,28 +18,28 @@
 //!
 //! # Implementation Details
 //!
-//! ## Lookup Tables
+//! ## Set-wise Pawn Operations
 //!
-//! Precomputed move masks for each square type:
-//! - `WHITE_PAWN_MOVES[sq]`: Valid non-capturing destinations for white pawns
-//! - `BLACK_PAWN_MOVES[sq]`: Valid non-capturing destinations for black pawns
+//! Pawn moves and capture candidates are computed for all pawns at once with shifts,
+//! so counting pawn moves needs no per-pawn loop, and capture generation only visits
+//! pawns that can actually capture.
+//!
+//! ## King Lookup Tables
+//!
+//! King moves use rank/file attack tables indexed by line occupancy. King captures use
+//! precomputed rays: the first two blockers on a ray determine the captured piece and
+//! the landing squares.
 //!
 //! ## Capture Generation Strategy
 //!
-//! Captures are generated using a recursive approach with XOR-based state updates:
-//!
-//! 1. Try all single captures from the current position
-//! 2. For each capture, temporarily apply it using XOR (modifies state)
-//! 3. Recursively search for additional captures
-//! 4. Undo the capture using XOR (restores state)
-//! 5. Track the maximum capture count across all sequences
-//! 6. Only add actions that achieve the maximum capture count
-//!
-//! This approach is cache-friendly and avoids allocating new board states.
+//! Capture sequences are explored depth-first. The state of a sequence is a small `Copy`
+//! struct passed by value, so there is nothing to undo when backtracking. The maximum
+//! capture count is tracked across all sequences, and only sequences that achieve it
+//! are kept.
 //!
 //! ## Const Generics
 //!
-//! Team-specific logic uses `const TEAM_INDEX: usize` to generate specialized
+//! Team- and direction-specific logic uses const generics to generate specialized
 //! code paths at compile time, avoiding runtime branching in hot loops.
 //!
 //! # Example
@@ -55,223 +55,600 @@
 //! assert!(actions.len() > 0);
 //! ```
 
-use super::{Action, Board, Team};
-use crate::state::{
-    MASK_COL_A, MASK_COL_B, MASK_COL_G, MASK_COL_H, MASK_ROW_1, MASK_ROW_2, MASK_ROW_7, MASK_ROW_8,
-    MASK_ROW_PROMOTIONS,
-};
+use super::{Action, Board, State, Team};
+use crate::state::{MASK_COL_A, MASK_COL_B, MASK_COL_G, MASK_COL_H, MASK_ROW_PROMOTIONS};
 
-/// Precomputed ray masks for each direction from each square.
-/// Used for early-exit checks in king capture generation.
-/// LEFT_RAY[sq] = all squares to the left of sq on the same row
-const LEFT_RAY: [u64; 64] = {
+/// All squares strictly beyond `sq` when stepping by (`col_step`, `row_step`).
+const fn ray_from(sq: usize, col_step: i32, row_step: i32) -> u64 {
+    let mut mask = 0u64;
+    let mut col = (sq % 8) as i32 + col_step;
+    let mut row = (sq / 8) as i32 + row_step;
+    while col >= 0 && col < 8 && row >= 0 && row < 8 {
+        mask |= 1u64 << (row * 8 + col);
+        col += col_step;
+        row += row_step;
+    }
+    mask
+}
+
+const fn ray_table(col_step: i32, row_step: i32) -> [u64; 64] {
     let mut rays = [0u64; 64];
     let mut sq = 0;
     while sq < 64 {
-        let col = sq % 8;
-        let row_start = sq - col;
-        // All squares from row_start to sq-1
-        let mut mask = 0u64;
-        let mut c = 0;
-        while c < col {
-            mask |= 1u64 << (row_start + c);
-            c += 1;
-        }
-        rays[sq] = mask;
+        rays[sq] = ray_from(sq, col_step, row_step);
         sq += 1;
     }
     rays
-};
+}
 
-/// RIGHT_RAY[sq] = all squares to the right of sq on the same row
-const RIGHT_RAY: [u64; 64] = {
-    let mut rays = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        let col = sq % 8;
-        let row_start = sq - col;
-        // All squares from sq+1 to row_end
-        let mut mask = 0u64;
-        let mut c = col + 1;
-        while c < 8 {
-            mask |= 1u64 << (row_start + c);
-            c += 1;
-        }
-        rays[sq] = mask;
-        sq += 1;
-    }
-    rays
-};
+/// Capture directions, expressed as the bit-index step they correspond to.
+/// `NO_DIRECTION` marks the start of a capture sequence.
+const NO_DIRECTION: i8 = 0;
+const LEFT: i8 = -1;
+const RIGHT: i8 = 1;
+const UP: i8 = 8;
+const DOWN: i8 = -8;
 
-/// UP_RAY[sq] = all squares above sq on the same column
-const UP_RAY: [u64; 64] = {
-    let mut rays = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        let col = sq % 8;
-        let row = sq / 8;
-        // All squares from sq+8 to top of column
-        let mut mask = 0u64;
-        let mut r = row + 1;
-        while r < 8 {
-            mask |= 1u64 << (r * 8 + col);
-            r += 1;
-        }
-        rays[sq] = mask;
-        sq += 1;
-    }
-    rays
-};
+/// Precomputed rays: all squares in one direction from each square.
+static LEFT_RAY: [u64; 64] = ray_table(-1, 0);
+static RIGHT_RAY: [u64; 64] = ray_table(1, 0);
+static UP_RAY: [u64; 64] = ray_table(0, 1);
+static DOWN_RAY: [u64; 64] = ray_table(0, -1);
 
-/// DOWN_RAY[sq] = all squares below sq on the same column
-const DOWN_RAY: [u64; 64] = {
-    let mut rays = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        let col = sq % 8;
-        let row = sq / 8;
-        // All squares from row-1 down to row 0
-        let mut mask = 0u64;
-        let mut r: i32 = row as i32 - 1;
-        while r >= 0 {
-            mask |= 1u64 << (r as usize * 8 + col);
-            r -= 1;
-        }
-        rays[sq] = mask;
-        sq += 1;
-    }
-    rays
-};
-
-/// Precomputed rank attack masks for king sliding moves.
-/// RANK_ATTACKS[sq][occ6] where occ6 is the 6-bit occupancy of columns 1-6.
-/// Returns a bitmask of all squares the king can reach along the rank.
-#[allow(clippy::large_const_arrays)]
-const RANK_ATTACKS: [[u64; 64]; 64] = {
-    let mut table = [[0u64; 64]; 64];
-    let mut sq = 0usize;
-    while sq < 64 {
-        let col = sq % 8;
-        let row_start = sq - col;
-
+/// Sliding attacks along an 8-square line: `LINE_ATTACKS[pos][occ6]` is the set of
+/// squares reachable from `pos`, where `occ6` is the occupancy of squares 1-6 (the
+/// end squares never block anything beyond them).
+///
+/// Tables are indexed by position on the line rather than by board square, which
+/// keeps them small enough (512 B + 4 KB) to stay resident in the L1 cache.
+const LINE_ATTACKS: [[u8; 64]; 8] = {
+    let mut table = [[0u8; 64]; 8];
+    let mut pos = 0usize;
+    while pos < 8 {
         let mut occ6 = 0usize;
         while occ6 < 64 {
-            // Expand 6-bit occupancy to full row (bits 1-6)
-            let occ = (occ6 as u64) << 1;
-            let mut attacks = 0u64;
-
-            // Move left
-            let mut c = col as i8 - 1;
-            while c >= 0 {
-                attacks |= 1u64 << (row_start + c as usize);
-                if (occ & (1u64 << c)) != 0 {
+            let occ = occ6 << 1;
+            let mut attacks = 0u8;
+            let mut i = pos;
+            while i > 0 {
+                i -= 1;
+                attacks |= 1 << i;
+                if occ & (1 << i) != 0 {
                     break;
                 }
-                c -= 1;
             }
-
-            // Move right
-            c = col as i8 + 1;
-            while c < 8 {
-                attacks |= 1u64 << (row_start + c as usize);
-                if (occ & (1u64 << c)) != 0 {
+            i = pos + 1;
+            while i < 8 {
+                attacks |= 1 << i;
+                if occ & (1 << i) != 0 {
                     break;
                 }
-                c += 1;
+                i += 1;
             }
-
-            table[sq][occ6] = attacks;
+            table[pos][occ6] = attacks;
             occ6 += 1;
         }
-        sq += 1;
+        pos += 1;
     }
     table
 };
 
-/// Precomputed file attack masks for king sliding moves.
-/// FILE_ATTACKS[sq][occ6] where occ6 is the 6-bit occupancy of rows 1-6.
-/// Returns a bitmask of all squares the king can reach along the file.
-#[allow(clippy::large_const_arrays)]
-const FILE_ATTACKS: [[u64; 64]; 64] = {
-    let mut table = [[0u64; 64]; 64];
-    let mut sq = 0usize;
-    while sq < 64 {
-        let col = sq % 8;
-        let row = sq / 8;
+/// Attacks along a rank, as a row byte.
+static RANK_ATTACKS: [[u8; 64]; 8] = LINE_ATTACKS;
 
-        let mut occ6 = 0usize;
+/// Attacks along a file, spread over column A.
+static FILE_ATTACKS: [[u64; 64]; 8] = {
+    let mut table = [[0u64; 64]; 8];
+    let mut row = 0;
+    while row < 8 {
+        let mut occ6 = 0;
         while occ6 < 64 {
-            // Expand 6-bit occupancy to full file (rows 1-6)
-            let occ = (occ6 as u64) << 1;
-            let mut attacks = 0u64;
-
-            // Move down
-            let mut r = row as i8 - 1;
-            while r >= 0 {
-                attacks |= 1u64 << (r as usize * 8 + col);
-                if (occ & (1u64 << r)) != 0 {
-                    break;
-                }
-                r -= 1;
+            let mut i = 0;
+            while i < 8 {
+                table[row][occ6] |= ((LINE_ATTACKS[row][occ6] as u64 >> i) & 1) << (i * 8);
+                i += 1;
             }
-
-            // Move up
-            r = row as i8 + 1;
-            while r < 8 {
-                attacks |= 1u64 << (r as usize * 8 + col);
-                if (occ & (1u64 << r)) != 0 {
-                    break;
-                }
-                r += 1;
-            }
-
-            table[sq][occ6] = attacks;
             occ6 += 1;
         }
-        sq += 1;
+        row += 1;
     }
     table
 };
 
-/// Masks to extract the relevant 6 bits for rank occupancy (columns 1-6).
-const RANK_OCC_MASK: [u64; 64] = {
-    let mut masks = [0u64; 64];
-    let mut sq = 0;
-    while sq < 64 {
-        let col = sq % 8;
-        let row_start = sq - col;
-        // Columns 1-6 (bits 1-6 of the row)
-        masks[sq] = 0x7Eu64 << row_start;
-        sq += 1;
-    }
-    masks
-};
+/// All squares a king on `sq` can slide to, including the first blocker in each
+/// direction.
+#[inline(always)]
+pub(crate) fn king_attacks(sq: usize, occupied: u64) -> u64 {
+    let sq = sq & 63;
+    let (col, row) = (sq & 7, sq >> 3);
 
-const WHITE_PAWN_MOVES: [u64; 64] = {
-    let mut moves = [0u64; 64];
-    let mut src_index = 0;
-    while src_index < 64 {
-        let src_mask = 1u64 << src_index;
-        moves[src_index] = (src_mask & !MASK_COL_A) >> 1u8 // left
-            | (src_mask & !MASK_COL_H) << 1u8 // right
-            | (src_mask & !MASK_ROW_8) << 8u8; // up
-        src_index += 1;
-    }
-    moves
-};
+    let rank_occ6 = (occupied >> (row * 8 + 1)) as usize & 0x3F;
+    // Gather the file's bits into one byte with a multiplication
+    let file_bits = (occupied >> col) & MASK_COL_A;
+    let file_occ6 = (file_bits.wrapping_mul(0x0002_0408_1020_4080) >> 57) as usize & 0x3F;
 
-const BLACK_PAWN_MOVES: [u64; 64] = {
-    let mut moves = [0u64; 64];
-    let mut src_index = 0;
-    while src_index < 64 {
-        let src_mask = 1u64 << src_index;
-        moves[src_index] = (src_mask & !MASK_COL_A) >> 1u8 // left
-            | (src_mask & !MASK_COL_H) << 1u8 // right
-            | (src_mask & !MASK_ROW_1) >> 8u8; // down
-        src_index += 1;
+    (u64::from(RANK_ATTACKS[col][rank_occ6]) << (row * 8)) | (FILE_ATTACKS[row][file_occ6] << col)
+}
+
+/// Pawns that can step left / right / forward onto an empty square.
+#[inline(always)]
+pub(crate) const fn pawn_movers<const TEAM_INDEX: usize>(pawns: u64, empty: u64) -> [u64; 3] {
+    [
+        pawns & !MASK_COL_A & (empty << 1),
+        pawns & !MASK_COL_H & (empty >> 1),
+        pawns
+            & if TEAM_INDEX == 0 {
+                empty >> 8
+            } else {
+                empty << 8
+            },
+    ]
+}
+
+/// Pawns that can capture (an adjacent hostile with an empty square behind it), by
+/// direction.
+struct PawnCaptures {
+    left: u64,
+    right: u64,
+    forward: u64,
+    /// Pawns whose first capture can be followed by a second one.
+    chaining: u64,
+}
+
+impl PawnCaptures {
+    #[inline(always)]
+    const fn new<const TEAM_INDEX: usize>(pawns: u64, hostile: u64, empty: u64) -> Self {
+        // Squares from which a pawn would have a capture in each direction
+        let from_left = (hostile << 1) & (empty << 2) & !(MASK_COL_A | MASK_COL_B);
+        let from_right = (hostile >> 1) & (empty >> 2) & !(MASK_COL_G | MASK_COL_H);
+        let from_forward = if TEAM_INDEX == 0 {
+            (hostile >> 8) & (empty >> 16)
+        } else {
+            (hostile << 8) & (empty << 16)
+        };
+        let left = pawns & from_left;
+        let right = pawns & from_right;
+        let forward = pawns & from_forward;
+        if left | right | forward == 0 {
+            return Self {
+                left,
+                right,
+                forward,
+                chaining: 0,
+            };
+        }
+
+        // A second capture never involves the squares changed by the first one (the start
+        // square and the captured piece), since pawns cannot turn back. So the sets above
+        // stay valid at the landing squares.
+        let after_forward = from_left | from_right | from_forward;
+        let chaining = (left & ((from_left | from_forward) << 2))
+            | (right & ((from_right | from_forward) >> 2))
+            | (forward
+                & if TEAM_INDEX == 0 {
+                    after_forward >> 16
+                } else {
+                    after_forward << 16
+                });
+        Self {
+            left,
+            right,
+            forward,
+            chaining,
+        }
     }
-    moves
-};
+
+    /// Pawns whose captures can be of maximum length: if any pawn can capture twice,
+    /// those that cannot are out.
+    #[inline(always)]
+    const fn candidates(&self) -> u64 {
+        if self.chaining != 0 {
+            self.chaining
+        } else {
+            self.left | self.right | self.forward
+        }
+    }
+}
+
+/// Finds a king's capture in one direction: the captured piece and the landing squares
+/// behind it. Both are zero when there is no capture in that direction.
+#[inline(always)]
+fn king_capture<const DIRECTION: i8>(sq: usize, occupied: u64, hostile: u64) -> (u64, u64) {
+    let sq = sq & 63;
+    let ray = match DIRECTION {
+        LEFT => LEFT_RAY[sq],
+        RIGHT => RIGHT_RAY[sq],
+        UP => UP_RAY[sq],
+        _ => DOWN_RAY[sq],
+    };
+    if ray & hostile == 0 {
+        return (0, 0);
+    }
+    let blockers = ray & occupied; // non-zero: contains a hostile
+
+    if DIRECTION > 0 {
+        let first = blockers & blockers.wrapping_neg();
+        let rest = blockers ^ first;
+        // Squares below the second blocker (all of them if there is none)
+        let below_second = (rest & rest.wrapping_neg()).wrapping_sub(1);
+        let landings = ray & below_second & !(first | (first - 1));
+        (first & hostile, landings)
+    } else {
+        let first = (1u64 << 63) >> blockers.leading_zeros();
+        let rest = blockers ^ first;
+        // Squares up to and including the second blocker (none if there is none).
+        // `rest` is below `first`, so it has at least one leading zero.
+        let upto_second = (u64::MAX >> 1) >> (rest.leading_zeros() - 1);
+        let landings = ray & (first - 1) & !upto_second;
+        (first & hostile, landings)
+    }
+}
+
+/// Whether a king on `sq` has any capture, given its [`king_attacks`].
+#[inline(always)]
+fn king_can_capture(sq: usize, attacks: u64, hostile: u64, empty: u64) -> bool {
+    // Hostiles reached by the king are the first piece in their direction, so all it
+    // takes is an empty square right behind one of them
+    let targets = attacks & hostile;
+    if targets == 0 {
+        return false;
+    }
+    let sq = sq & 63;
+    let landings = ((targets & LEFT_RAY[sq] & !MASK_COL_A) >> 1)
+        | ((targets & RIGHT_RAY[sq] & !MASK_COL_H) << 1)
+        | ((targets & UP_RAY[sq]) << 8)
+        | ((targets & DOWN_RAY[sq]) >> 8);
+    landings & empty != 0
+}
+
+/// The state of a capture sequence in progress. Captured pieces leave the board as they
+/// are taken, and the moving piece's start square counts as empty.
+#[derive(Clone, Copy)]
+struct Chain {
+    /// Current square of the capturing piece.
+    at: u64,
+    hostile: u64,
+    empty: u64,
+    captured: u64,
+    /// Number of pieces in `captured`.
+    length: u32,
+}
+
+impl Chain {
+    #[inline(always)]
+    const fn capture(&self, captured: u64, landing: u64) -> Self {
+        Self {
+            at: landing,
+            hostile: self.hostile ^ captured,
+            empty: self.empty | captured,
+            captured: self.captured | captured,
+            length: self.length + 1,
+        }
+    }
+}
+
+/// Collects the maximum-length capture sequences of one position.
+struct CaptureCollector<'a> {
+    actions: &'a mut Vec<Action>,
+    /// Longest sequence found so far.
+    max_length: u32,
+    /// Start square of the piece being expanded.
+    src: u64,
+    /// All kings on the board before the move.
+    kings: u64,
+}
+
+impl CaptureCollector<'_> {
+    /// Records a finished sequence, keeping only those of maximum length.
+    #[inline(always)]
+    fn finish<const TEAM_INDEX: usize, const IS_KING: bool>(&mut self, chain: &Chain) {
+        if chain.length < self.max_length {
+            return;
+        }
+
+        let moved = self.src ^ chain.at;
+        let own_kings = if IS_KING {
+            moved
+        } else {
+            // A pawn promotes only if the sequence ends on the promotion row
+            chain.at & MASK_ROW_PROMOTIONS[TEAM_INDEX]
+        };
+        let mut delta = State::zeros();
+        delta.pieces[TEAM_INDEX] = moved;
+        delta.pieces[1 - TEAM_INDEX] = chain.captured;
+        // XOR, not OR: the piece may end on the square of a king it captured earlier
+        delta.kings = own_kings ^ (chain.captured & self.kings);
+
+        if chain.length > self.max_length {
+            self.actions.clear();
+            self.max_length = chain.length;
+        } else if self.actions.iter().any(|a| a.delta == delta) {
+            // An identical action (same delta, i.e. same resulting position) was already
+            // generated. Different capture orders over the same pieces to the same
+            // landing square, and the two directions of a king loop back to its start,
+            // produce identical actions; returning them twice makes callers that index
+            // moves (e.g. MCTS) treat one move as two.
+            return;
+        }
+        self.actions.push(Action { delta });
+    }
+
+    /// Extends a pawn's capture sequence.
+    ///
+    /// `PREVIOUS` is the direction of the previous capture; reversing it is prohibited
+    /// (180-degree turn rule). Pawns never capture backward, so only left/right matter.
+    fn pawn<const TEAM_INDEX: usize, const PREVIOUS: i8>(&mut self, chain: Chain) {
+        let mut extended = false;
+
+        if PREVIOUS != RIGHT {
+            let from = chain.at & !(MASK_COL_A | MASK_COL_B);
+            let (captured, landing) = ((from >> 1) & chain.hostile, (from >> 2) & chain.empty);
+            if captured != 0 && landing != 0 {
+                extended = true;
+                self.pawn::<TEAM_INDEX, LEFT>(chain.capture(captured, landing));
+            }
+        }
+
+        if PREVIOUS != LEFT {
+            let from = chain.at & !(MASK_COL_G | MASK_COL_H);
+            let (captured, landing) = ((from << 1) & chain.hostile, (from << 2) & chain.empty);
+            if captured != 0 && landing != 0 {
+                extended = true;
+                self.pawn::<TEAM_INDEX, RIGHT>(chain.capture(captured, landing));
+            }
+        }
+
+        let (captured, landing) = if TEAM_INDEX == 0 {
+            (
+                (chain.at << 8) & chain.hostile,
+                (chain.at << 16) & chain.empty,
+            )
+        } else {
+            (
+                (chain.at >> 8) & chain.hostile,
+                (chain.at >> 16) & chain.empty,
+            )
+        };
+        if captured != 0 && landing != 0 {
+            extended = true;
+            // Forward never conflicts with a later left/right capture
+            self.pawn::<TEAM_INDEX, UP>(chain.capture(captured, landing));
+        }
+
+        if !extended && chain.length > 0 {
+            self.finish::<TEAM_INDEX, false>(&chain);
+        }
+    }
+
+    /// Extends a king's capture sequence. `PREVIOUS` as in [`Self::pawn`].
+    fn king<const TEAM_INDEX: usize, const PREVIOUS: i8>(&mut self, chain: Chain) {
+        // Even capturing everything left cannot reach the current maximum
+        if chain.length + chain.hostile.count_ones() < self.max_length {
+            return;
+        }
+
+        let mut extended = false;
+        if PREVIOUS != RIGHT {
+            extended |= self.king_direction::<TEAM_INDEX, LEFT>(&chain);
+        }
+        if PREVIOUS != LEFT {
+            extended |= self.king_direction::<TEAM_INDEX, RIGHT>(&chain);
+        }
+        if PREVIOUS != DOWN {
+            extended |= self.king_direction::<TEAM_INDEX, UP>(&chain);
+        }
+        if PREVIOUS != UP {
+            extended |= self.king_direction::<TEAM_INDEX, DOWN>(&chain);
+        }
+
+        if !extended && chain.length > 0 {
+            self.finish::<TEAM_INDEX, true>(&chain);
+        }
+    }
+
+    /// Tries the capture in one direction with every landing square, nearest first.
+    /// Returns whether there was a capture.
+    #[inline(always)]
+    fn king_direction<const TEAM_INDEX: usize, const DIRECTION: i8>(
+        &mut self,
+        chain: &Chain,
+    ) -> bool {
+        let sq = chain.at.trailing_zeros() as usize;
+        let (captured, mut landings) = king_capture::<DIRECTION>(sq, !chain.empty, chain.hostile);
+        if captured == 0 || landings == 0 {
+            return false;
+        }
+        while landings != 0 {
+            let landing = if DIRECTION > 0 {
+                landings & landings.wrapping_neg()
+            } else {
+                (1u64 << 63) >> landings.leading_zeros()
+            };
+            landings ^= landing;
+            self.king::<TEAM_INDEX, DIRECTION>(chain.capture(captured, landing));
+        }
+        true
+    }
+}
+
+impl State {
+    /// Appends all legal captures for the team to `actions`, which must be empty.
+    #[inline(always)]
+    pub(crate) fn captures_into<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>) {
+        let friendly = self.pieces[TEAM_INDEX];
+        let hostile = self.pieces[1 - TEAM_INDEX];
+        let empty = self.empty();
+
+        // Restrict generation to the pieces that can capture at all
+        let pawns =
+            PawnCaptures::new::<TEAM_INDEX>(friendly & !self.kings, hostile, empty).candidates();
+        let mut kings = 0;
+        let mut candidates = friendly & self.kings;
+        while candidates != 0 {
+            let sq = candidates.trailing_zeros() as usize;
+            if king_can_capture(sq, king_attacks(sq, !empty), hostile, empty) {
+                kings |= 1u64 << sq;
+            }
+            candidates &= candidates - 1;
+        }
+
+        if pawns | kings != 0 {
+            self.collect_captures::<TEAM_INDEX>(pawns, kings, actions);
+        }
+    }
+
+    /// Expands the capture sequences of the given pieces. Kings go first, as they often
+    /// have longer sequences.
+    #[inline(never)]
+    fn collect_captures<const TEAM_INDEX: usize>(
+        &self,
+        mut pawns: u64,
+        mut kings: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        let mut collector = CaptureCollector {
+            actions,
+            max_length: 0,
+            src: 0,
+            kings: self.kings,
+        };
+        let start = |src: u64| Chain {
+            at: src,
+            hostile: self.pieces[1 - TEAM_INDEX],
+            empty: self.empty() | src,
+            captured: 0,
+            length: 0,
+        };
+
+        while kings != 0 {
+            let src = kings & kings.wrapping_neg();
+            collector.src = src;
+            collector.king::<TEAM_INDEX, NO_DIRECTION>(start(src));
+            kings ^= src;
+        }
+        while pawns != 0 {
+            let src = pawns & pawns.wrapping_neg();
+            collector.src = src;
+            collector.pawn::<TEAM_INDEX, NO_DIRECTION>(start(src));
+            pawns ^= src;
+        }
+    }
+
+    /// Appends all non-capturing moves for the team to `actions`.
+    #[inline(always)]
+    fn moves_into<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>) {
+        let friendly = self.pieces[TEAM_INDEX];
+        let empty = self.empty();
+
+        let mut kings = friendly & self.kings;
+        while kings != 0 {
+            let src = kings & kings.wrapping_neg();
+            let mut dests = king_attacks(src.trailing_zeros() as usize, !empty) & empty;
+            while dests != 0 {
+                let dest = dests & dests.wrapping_neg();
+                actions.push(Action::new_move_as_king::<TEAM_INDEX>(src, dest));
+                dests ^= dest;
+            }
+            kings ^= src;
+        }
+
+        let [left, right, forward] = pawn_movers::<TEAM_INDEX>(friendly & !self.kings, empty);
+        let mut pawns = left | right | forward; // skip blocked pawns
+        let count = left.count_ones() + right.count_ones() + forward.count_ones();
+
+        // Which of its three moves a pawn has is unpredictable for the CPU, so write all
+        // three unconditionally and only advance past the legal ones. This needs room for
+        // up to three more actions than there are moves.
+        actions.reserve(count as usize + 3);
+        let start = actions.len();
+        let out = &mut actions.spare_capacity_mut()[..count as usize + 3];
+        let mut written = 0;
+        while pawns != 0 {
+            let src = pawns & pawns.wrapping_neg();
+            let mut write = |dest: u64, movers: u64| {
+                let mut delta = State::zeros();
+                delta.pieces[TEAM_INDEX] = src | dest;
+                delta.kings = dest & MASK_ROW_PROMOTIONS[TEAM_INDEX];
+                out[written].write(Action { delta });
+                written += usize::from(movers & src != 0);
+            };
+            // In ascending order of destination
+            if TEAM_INDEX == 1 {
+                write(src >> 8, forward);
+            }
+            write(src >> 1, left);
+            write(src << 1, right);
+            if TEAM_INDEX == 0 {
+                write(src << 8, forward);
+            }
+            pawns ^= src;
+        }
+        debug_assert_eq!(written, count as usize);
+        // SAFETY: the first `written` spare elements have been initialized: `written` only
+        // advances past an element after writing it.
+        unsafe { actions.set_len(start + written) };
+    }
+
+    /// Counts the legal actions of the team. `scratch` is only used for captures.
+    #[inline(always)]
+    pub(crate) fn count_actions<const TEAM_INDEX: usize>(&self, scratch: &mut Vec<Action>) -> u64 {
+        let friendly = self.pieces[TEAM_INDEX];
+        let hostile = self.pieces[1 - TEAM_INDEX];
+        let empty = self.empty();
+        let pawns = friendly & !self.kings;
+
+        // Gather king moves and capture candidates in the same pass
+        let mut count = 0;
+        let mut capturing_kings = 0;
+        let mut kings = friendly & self.kings;
+        while kings != 0 {
+            let sq = kings.trailing_zeros() as usize;
+            let attacks = king_attacks(sq, !empty);
+            count += (attacks & empty).count_ones();
+            if king_can_capture(sq, attacks, hostile, empty) {
+                capturing_kings |= 1u64 << sq;
+            }
+            kings &= kings - 1;
+        }
+
+        let captures = PawnCaptures::new::<TEAM_INDEX>(pawns, hostile, empty);
+        if captures.chaining | capturing_kings != 0 {
+            scratch.clear();
+            self.collect_captures::<TEAM_INDEX>(captures.candidates(), capturing_kings, scratch);
+            return scratch.len() as u64;
+        } else if captures.candidates() != 0 {
+            // Only single pawn captures, which are all distinct
+            return u64::from(
+                captures.left.count_ones()
+                    + captures.right.count_ones()
+                    + captures.forward.count_ones(),
+            );
+        }
+
+        let [left, right, forward] = pawn_movers::<TEAM_INDEX>(pawns, empty);
+        u64::from(count + left.count_ones() + right.count_ones() + forward.count_ones())
+    }
+
+    /// Whether the team has any capture.
+    fn has_capture<const TEAM_INDEX: usize>(&self) -> bool {
+        let friendly = self.pieces[TEAM_INDEX];
+        let hostile = self.pieces[1 - TEAM_INDEX];
+        let empty = self.empty();
+        if PawnCaptures::new::<TEAM_INDEX>(friendly & !self.kings, hostile, empty).candidates() != 0
+        {
+            return true;
+        }
+        let mut kings = friendly & self.kings;
+        while kings != 0 {
+            let sq = kings.trailing_zeros() as usize;
+            if king_can_capture(sq, king_attacks(sq, !empty), hostile, empty) {
+                return true;
+            }
+            kings &= kings - 1;
+        }
+        false
+    }
+}
 
 impl Board {
     /// Computes the valid actions of the board.
@@ -289,19 +666,9 @@ impl Board {
     /// a Vec across multiple calls without manual clearing.
     #[inline]
     pub fn actions_into(&self, actions: &mut Vec<Action>) {
-        actions.clear();
-        if self.turn == Team::White {
-            self.generate_captures::<0>(actions);
-
-            if actions.is_empty() {
-                self.generate_moves::<0>(actions);
-            }
-        } else {
-            self.generate_captures::<1>(actions);
-
-            if actions.is_empty() {
-                self.generate_moves::<1>(actions);
-            }
+        match self.turn {
+            Team::White => self.state.actions_into::<0>(actions),
+            Team::Black => self.state.actions_into::<1>(actions),
         }
     }
 
@@ -312,685 +679,28 @@ impl Board {
     /// Returns 0 for terminal positions (no actions available).
     #[inline]
     pub fn count_actions(&self, scratch: &mut Vec<Action>) -> u64 {
-        if self.turn == Team::White {
-            let capture_count = self.count_captures::<0>(scratch);
-            if capture_count > 0 {
-                capture_count
-            } else {
-                self.count_moves::<0>()
-            }
-        } else {
-            let capture_count = self.count_captures::<1>(scratch);
-            if capture_count > 0 {
-                capture_count
-            } else {
-                self.count_moves::<1>()
-            }
+        match self.turn {
+            Team::White => self.state.count_actions::<0>(scratch),
+            Team::Black => self.state.count_actions::<1>(scratch),
         }
     }
 
-    /// Count captures using provided scratch buffer to avoid allocation.
-    fn count_captures<const TEAM_INDEX: usize>(&self, scratch: &mut Vec<Action>) -> u64 {
-        let may_have_pawn_captures = self.has_any_pawn_captures::<TEAM_INDEX>();
-        let has_friendly_kings = (self.friendly_pieces() & self.state.kings) != 0;
-
-        if !may_have_pawn_captures && !has_friendly_kings {
-            return 0;
+    /// Whether the side to move has any capture.
+    pub(crate) fn can_capture_any(&self) -> bool {
+        match self.turn {
+            Team::White => self.state.has_capture::<0>(),
+            Team::Black => self.state.has_capture::<1>(),
         }
-
-        // For captures, we need to track max length and generate actions
-        // to properly implement the maximum capture rule.
-        scratch.clear();
-        let mut max_length: u32 = 0;
-        let mut board = *self;
-
-        if has_friendly_kings {
-            Self::generate_king_captures_with_board::<TEAM_INDEX>(
-                &mut board,
-                scratch,
-                &mut max_length,
-            );
-        }
-
-        if may_have_pawn_captures {
-            Self::generate_pawn_captures_with_board::<TEAM_INDEX>(
-                &mut board,
-                scratch,
-                &mut max_length,
-            );
-        }
-
-        scratch.len() as u64
     }
+}
 
-    /// Count non-capture moves without generating Action structs.
-    fn count_moves<const TEAM_INDEX: usize>(&self) -> u64 {
-        let empty = self.state.empty();
-        self.count_king_moves::<TEAM_INDEX>(empty) + self.count_pawn_moves::<TEAM_INDEX>(empty)
-    }
-
-    /// Count pawn moves using bitboard popcount.
+impl State {
     #[inline]
-    fn count_pawn_moves<const TEAM_INDEX: usize>(&self, empty: u64) -> u64 {
-        let friendly_pawns = self.friendly_pieces() & !self.state.kings;
-        let mut count = 0u64;
-        let mut pawns = friendly_pawns;
-
-        while pawns != 0 {
-            let src_mask = pawns & pawns.wrapping_neg();
-            let src_index = src_mask.trailing_zeros() as usize;
-            let moves = if TEAM_INDEX == 0 {
-                WHITE_PAWN_MOVES[src_index] & empty
-            } else {
-                BLACK_PAWN_MOVES[src_index] & empty
-            };
-            count += moves.count_ones() as u64;
-            pawns ^= src_mask;
-        }
-        count
-    }
-
-    /// Count king moves using precomputed attack tables.
-    /// This is much faster than iterating per-direction.
-    #[inline]
-    fn count_king_moves<const TEAM_INDEX: usize>(&self, empty: u64) -> u64 {
-        let occupied = !empty;
-        let mut friendly_kings = self.friendly_pieces() & self.state.kings;
-        let mut count = 0u64;
-
-        while friendly_kings != 0 {
-            let src_mask = friendly_kings & friendly_kings.wrapping_neg();
-            let sq = src_mask.trailing_zeros() as usize;
-
-            // Get king attacks using lookup tables
-            let attacks = Self::king_attacks_lut(sq, occupied);
-            count += (attacks & empty).count_ones() as u64;
-
-            friendly_kings ^= src_mask;
-        }
-        count
-    }
-
-    /// Get all squares a king can attack from a given square using lookup tables.
-    /// This uses precomputed rank and file attack tables indexed by occupancy.
-    #[inline(always)]
-    fn king_attacks_lut(sq: usize, occupied: u64) -> u64 {
-        // Extract 6-bit occupancy for rank (columns 1-6)
-        let rank_occ = (occupied & RANK_OCC_MASK[sq]) >> (sq - sq % 8 + 1);
-        let rank_occ6 = rank_occ as usize & 0x3F;
-
-        // Extract 6-bit occupancy for file (rows 1-6)
-        // We need to compress the file bits into 6 consecutive bits
-        let col = sq % 8;
-        let file_bits = (occupied >> col) & 0x0101_0101_0101_0101u64;
-        // Multiply trick to gather bits: multiply by a magic number and shift
-        let file_occ6 = ((file_bits.wrapping_mul(0x0002_0408_1020_4080u64)) >> 57) as usize & 0x3F;
-
-        // Lookup attacks from precomputed tables
-        RANK_ATTACKS[sq][rank_occ6] | FILE_ATTACKS[sq][file_occ6]
-    }
-
-    /// Quick check if any pawn captures are possible using bulk bitboard ops.
-    ///
-    /// For each direction, verifies that the SAME pawn has both:
-    /// - An adjacent hostile piece (to capture)
-    /// - An empty square beyond it (to land on)
-    const fn has_any_pawn_captures<const TEAM_INDEX: usize>(&self) -> bool {
-        let friendly_pawns = self.friendly_pieces() & !self.state.kings;
-        if friendly_pawns == 0 {
-            return false;
-        }
-
-        let hostile = self.hostile_pieces();
-        let empty = self.state.empty();
-
-        // Check left captures: pawn at P, hostile at P-1, empty at P-2
-        {
-            let eligible = friendly_pawns & !(MASK_COL_A | MASK_COL_B);
-            let adjacent_hostile = (eligible >> 1) & hostile; // Hostiles at P-1
-            let landing_clear = (eligible >> 2) & empty; // Empty at P-2
-                                                         // Correlate: landing at L means hostile must be at L+1
-            if (landing_clear << 1) & adjacent_hostile != 0 {
-                return true;
-            }
-        }
-
-        // Check right captures: pawn at P, hostile at P+1, empty at P+2
-        {
-            let eligible = friendly_pawns & !(MASK_COL_G | MASK_COL_H);
-            let adjacent_hostile = (eligible << 1) & hostile; // Hostiles at P+1
-            let landing_clear = (eligible << 2) & empty; // Empty at P+2
-                                                         // Correlate: landing at L means hostile must be at L-1
-            if (landing_clear >> 1) & adjacent_hostile != 0 {
-                return true;
-            }
-        }
-
-        // Check vertical captures (team-dependent)
-        if TEAM_INDEX == 0 {
-            // White: up captures (pawn at P, hostile at P+8, empty at P+16)
-            let eligible = friendly_pawns & !(MASK_ROW_7 | MASK_ROW_8);
-            let adjacent_hostile = (eligible << 8) & hostile;
-            let landing_clear = (eligible << 16) & empty;
-            if (landing_clear >> 8) & adjacent_hostile != 0 {
-                return true;
-            }
-        } else {
-            // Black: down captures (pawn at P, hostile at P-8, empty at P-16)
-            let eligible = friendly_pawns & !(MASK_ROW_1 | MASK_ROW_2);
-            let adjacent_hostile = (eligible >> 8) & hostile;
-            let landing_clear = (eligible >> 16) & empty;
-            if (landing_clear << 8) & adjacent_hostile != 0 {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    #[inline]
-    fn generate_captures<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>) {
-        // Early exit checks:
-        // - Pawn captures use a fast bulk bitboard check (no iteration)
-        // - King captures just check existence (actual capture check happens during generation)
-        let may_have_pawn_captures = self.has_any_pawn_captures::<TEAM_INDEX>();
-        let has_friendly_kings = (self.friendly_pieces() & self.state.kings) != 0;
-
-        if !may_have_pawn_captures && !has_friendly_kings {
-            return;
-        }
-
-        // Track max capture length inline to avoid second pass
-        let mut max_length: u32 = 0;
-
-        // We need a mutable copy for the recursive capture generation
-        let mut board = *self;
-
-        // Generate king captures first (kings often have longer chains)
-        if has_friendly_kings {
-            Self::generate_king_captures_with_board::<TEAM_INDEX>(
-                &mut board,
-                actions,
-                &mut max_length,
-            );
-        }
-
-        // Generate pawn captures (only if bulk check passed)
-        if may_have_pawn_captures {
-            Self::generate_pawn_captures_with_board::<TEAM_INDEX>(
-                &mut board,
-                actions,
-                &mut max_length,
-            );
-        }
-    }
-
-    /// Helper to push action while tracking max capture length
-    #[inline(always)]
-    fn push_capture_action<const TEAM_INDEX: usize>(
-        actions: &mut Vec<Action>,
-        max_length: &mut u32,
-        action: Action,
-    ) {
-        let length = action.delta.pieces[1 - TEAM_INDEX].count_ones();
-        if length > *max_length {
-            // New best - clear existing and update max
-            actions.clear();
-            *max_length = length;
-            actions.push(action);
-        } else if length == *max_length {
-            // Equal to best - add unless an identical action (same delta, i.e. same
-            // resulting position) was already generated. Different capture orders over
-            // the same pieces to the same landing square, and the two directions of a
-            // king loop back to its start, produce identical actions; returning them
-            // twice makes callers that index moves (e.g. MCTS) treat one move as two.
-            if !actions.iter().any(|a| a.delta == action.delta) {
-                actions.push(action);
-            }
-        }
-        // length < max_length: discard
-    }
-
-    #[inline]
-    fn generate_pawn_captures_with_board<const TEAM_INDEX: usize>(
-        board: &mut Self,
-        actions: &mut Vec<Action>,
-        max_length: &mut u32,
-    ) {
-        let mut friendly_pawns = board.friendly_pieces() & !board.state.kings;
-
-        while friendly_pawns != 0u64 {
-            let src_mask = friendly_pawns & friendly_pawns.wrapping_neg(); // get lowest set bit
-
-            // Start with no previous direction (0)
-            Self::generate_pawn_captures_at::<TEAM_INDEX, 0>(
-                board,
-                actions,
-                max_length,
-                src_mask,
-                Action::EMPTY,
-            );
-
-            friendly_pawns ^= src_mask; // clear lowest set bit
-        }
-    }
-
-    /// Generates pawn capture sequences with 180-degree turn prevention.
-    ///
-    /// # Const Parameters
-    /// - `TEAM_INDEX`: 0 for White, 1 for Black
-    /// - `PREVIOUS_DIRECTION`: The direction of the previous capture in the sequence.
-    ///   - 0: No previous capture (initial state)
-    ///   - -1: Previous capture was left
-    ///   - 1: Previous capture was right
-    ///   - 8: Previous capture was up (forward for white)
-    ///   - -8: Previous capture was down (forward for black)
-    ///
-    /// The 180-degree turn rule prohibits reversing direction within a capture sequence
-    /// (e.g., left then right, or right then left).
-    #[inline]
-    fn generate_pawn_captures_at<const TEAM_INDEX: usize, const PREVIOUS_DIRECTION: i8>(
-        board: &mut Self,
-        actions: &mut Vec<Action>,
-        max_length: &mut u32,
-        src_mask: u64,
-        previous_action: Action,
-    ) {
-        let mut has_more_captures = false;
-
-        let hostile_pieces = board.hostile_pieces();
-        let empty = board.state.empty();
-
-        // Generate pawn left captures (direction = -1)
-        // Skip if previous direction was right (+1), as that would be a 180-degree turn
-        if PREVIOUS_DIRECTION != 1 {
-            let left_capture_mask =
-                ((src_mask & !(MASK_COL_A | MASK_COL_B)) >> 1u8) & hostile_pieces;
-            let left_dest_mask = ((src_mask & !(MASK_COL_A | MASK_COL_B)) >> 2u8) & empty;
-            if left_capture_mask != 0u64 && left_dest_mask != 0u64 {
-                has_more_captures = true;
-
-                let capture_action = Action::new_capture_as_pawn::<TEAM_INDEX>(
-                    src_mask,
-                    left_dest_mask,
-                    left_capture_mask,
-                    board.state.kings,
-                );
-
-                // Apply action
-                board.apply_(&capture_action);
-
-                Self::generate_pawn_captures_at::<TEAM_INDEX, -1>(
-                    board,
-                    actions,
-                    max_length,
-                    left_dest_mask,
-                    previous_action.combine(&capture_action),
-                );
-
-                // Undo action
-                board.apply_(&capture_action);
-            }
-        }
-
-        // Generate pawn right captures (direction = +1)
-        // Skip if previous direction was left (-1), as that would be a 180-degree turn
-        if PREVIOUS_DIRECTION != -1 {
-            let right_capture_mask =
-                ((src_mask & !(MASK_COL_G | MASK_COL_H)) << 1u8) & hostile_pieces;
-            let right_dest_mask = ((src_mask & !(MASK_COL_G | MASK_COL_H)) << 2u8) & empty;
-            if right_capture_mask != 0u64 && right_dest_mask != 0u64 {
-                has_more_captures = true;
-
-                let capture_action = Action::new_capture_as_pawn::<TEAM_INDEX>(
-                    src_mask,
-                    right_dest_mask,
-                    right_capture_mask,
-                    board.state.kings,
-                );
-
-                // Apply action
-                board.apply_(&capture_action);
-
-                Self::generate_pawn_captures_at::<TEAM_INDEX, 1>(
-                    board,
-                    actions,
-                    max_length,
-                    right_dest_mask,
-                    previous_action.combine(&capture_action),
-                );
-
-                // Undo action
-                board.apply_(&capture_action);
-            }
-        }
-
-        // Generate pawn vertical captures (white=up, black=down)
-        // Vertical direction is +8 for white (up), -8 for black (down)
-        // Note: Pawns cannot capture backward, so there's no opposite vertical direction to check
-        let (vert_capture_mask, vert_dest_mask): (u64, u64) = if TEAM_INDEX == 0 {
-            let mask = !(MASK_ROW_7 | MASK_ROW_8);
-            (
-                ((src_mask & mask) << 8u8) & hostile_pieces,
-                ((src_mask & mask) << 16u8) & empty,
-            )
-        } else {
-            let mask = !(MASK_ROW_1 | MASK_ROW_2);
-            (
-                ((src_mask & mask) >> 8u8) & hostile_pieces,
-                ((src_mask & mask) >> 16u8) & empty,
-            )
-        };
-
-        // Vertical captures don't conflict with left/right (no 180-degree turn possible)
-        // since pawns can't capture backward
-        if vert_capture_mask != 0u64 && vert_dest_mask != 0u64 {
-            has_more_captures = true;
-            let capture_action = Action::new_capture_as_pawn::<TEAM_INDEX>(
-                src_mask,
-                vert_dest_mask,
-                vert_capture_mask,
-                board.state.kings,
-            );
-
-            board.apply_(&capture_action);
-
-            // Select const generic direction based on team (white=up/8, black=down/-8)
-            if TEAM_INDEX == 0 {
-                Self::generate_pawn_captures_at::<TEAM_INDEX, 8>(
-                    board,
-                    actions,
-                    max_length,
-                    vert_dest_mask,
-                    previous_action.combine(&capture_action),
-                );
-            } else {
-                Self::generate_pawn_captures_at::<TEAM_INDEX, -8>(
-                    board,
-                    actions,
-                    max_length,
-                    vert_dest_mask,
-                    previous_action.combine(&capture_action),
-                );
-            }
-
-            board.apply_(&capture_action);
-        }
-
-        if !has_more_captures && !previous_action.is_empty() {
-            // Add promotion if the capture sequence ends on the promotion row.
-            // Note: src_mask here is the final destination of the sequence.
-            let mut final_action = previous_action;
-            let promotion_mask = MASK_ROW_PROMOTIONS[TEAM_INDEX];
-            if src_mask & promotion_mask != 0 {
-                // Promote the pawn at the final destination
-                final_action.delta.kings ^= src_mask;
-            }
-            Self::push_capture_action::<TEAM_INDEX>(actions, max_length, final_action);
-        }
-    }
-
-    #[inline]
-    fn generate_king_captures_with_board<const TEAM_INDEX: usize>(
-        board: &mut Self,
-        actions: &mut Vec<Action>,
-        max_length: &mut u32,
-    ) {
-        let mut friendly_kings = board.friendly_pieces() & board.state.kings;
-
-        while friendly_kings != 0u64 {
-            let src_mask = friendly_kings & friendly_kings.wrapping_neg(); // get lowest set bit
-
-            Self::generate_king_captures_at::<TEAM_INDEX, 0i8>(
-                board,
-                actions,
-                max_length,
-                src_mask,
-                Action::EMPTY,
-            );
-
-            friendly_kings ^= src_mask; // clear lowest set bit
-        }
-    }
-
-    #[inline]
-    fn generate_king_captures_at<const TEAM_INDEX: usize, const PREVIOUS_DIRECTION: i8>(
-        board: &mut Self,
-        actions: &mut Vec<Action>,
-        max_length: &mut u32,
-        src_mask: u64,
-        previous_action: Action,
-    ) {
-        let mut has_more_captures = false;
-
-        let friendly_pieces = board.friendly_pieces();
-        let hostile_pieces = board.hostile_pieces();
-
-        let src_index = src_mask.trailing_zeros() as usize;
-
-        // Early exit checks using ray masks:
-        // Only scan a direction if there's at least one hostile in that direction.
-        // This avoids calling gen_inner for directions with no possible captures.
-
-        // Eat left (only if not coming from right and hostile exists left)
-        if PREVIOUS_DIRECTION != 1 && (hostile_pieces & LEFT_RAY[src_index]) != 0 {
-            board
-                .gen_inner::<-1i8, PREVIOUS_DIRECTION, TEAM_INDEX, { !(MASK_COL_A | MASK_COL_B) }>(
-                    src_mask,
-                    src_index as u8,
-                    friendly_pieces,
-                    hostile_pieces,
-                    &mut has_more_captures,
-                    actions,
-                    max_length,
-                    previous_action,
-                );
-        }
-
-        // Eat right (only if not coming from left and hostile exists right)
-        if PREVIOUS_DIRECTION != -1 && (hostile_pieces & RIGHT_RAY[src_index]) != 0 {
-            board.gen_inner::<1i8, PREVIOUS_DIRECTION, TEAM_INDEX, { !(MASK_COL_G | MASK_COL_H) }>(
-                src_mask,
-                src_index as u8,
-                friendly_pieces,
-                hostile_pieces,
-                &mut has_more_captures,
-                actions,
-                max_length,
-                previous_action,
-            );
-        }
-
-        // Eat up (only if not coming from down and hostile exists up)
-        if PREVIOUS_DIRECTION != -8 && (hostile_pieces & UP_RAY[src_index]) != 0 {
-            board.gen_inner::<8i8, PREVIOUS_DIRECTION, TEAM_INDEX, { !(MASK_ROW_7 | MASK_ROW_8) }>(
-                src_mask,
-                src_index as u8,
-                friendly_pieces,
-                hostile_pieces,
-                &mut has_more_captures,
-                actions,
-                max_length,
-                previous_action,
-            );
-        }
-
-        // Eat down (only if not coming from up and hostile exists down)
-        if PREVIOUS_DIRECTION != 8 && (hostile_pieces & DOWN_RAY[src_index]) != 0 {
-            board
-                .gen_inner::<-8i8, PREVIOUS_DIRECTION, TEAM_INDEX, { !(MASK_ROW_1 | MASK_ROW_2) }>(
-                    src_mask,
-                    src_index as u8,
-                    friendly_pieces,
-                    hostile_pieces,
-                    &mut has_more_captures,
-                    actions,
-                    max_length,
-                    previous_action,
-                );
-        }
-
-        if !has_more_captures && !previous_action.is_empty() {
-            Self::push_capture_action::<TEAM_INDEX>(actions, max_length, previous_action);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)] // Internal recursive function with const generics
-    #[inline(always)]
-    fn gen_inner<
-        const DIRECTION: i8,
-        const PREVIOUS_DIRECTION: i8,
-        const TEAM_INDEX: usize,
-        const CHECKMASK: u64,
-    >(
-        &mut self,
-        src_mask: u64,
-        src_index: u8,
-        friendly_pieces: u64,
-        hostile_pieces: u64,
-        has_more_captures: &mut bool,
-        actions: &mut Vec<Action>,
-        max_length: &mut u32,
-        previous_action: Action,
-    ) {
-        // Note: DIRECTION == -PREVIOUS_DIRECTION check is now done at caller level
-        // with early ray mask checks for better performance.
-
-        // If we cannot capture, abort
-        if (CHECKMASK >> src_index) & 1u64 != 1u64 {
-            return;
-        }
-
-        let mut temp_index = src_index as i8 + DIRECTION;
-        const NO_CAPTURE: u8 = 255; // Sentinel value (valid indices are 0-63)
-        let mut capture_index: u8 = NO_CAPTURE;
-        let mut possible_move_indices: [u8; 7] = [0; 7]; // Max 7 landing squares in any direction
-        let mut possible_move_count: usize = 0;
-
-        // Use simple comparison instead of Range::contains for performance
-        #[allow(clippy::manual_range_contains)]
-        while temp_index >= 0 && temp_index <= 63 {
-            let temp_index_mask = 1u64 << temp_index;
-            if friendly_pieces & temp_index_mask != 0 {
-                // Blocked by friendly
-                break;
-            }
-            if hostile_pieces & temp_index_mask != 0 {
-                if capture_index != NO_CAPTURE {
-                    // Either encountered two hostiles after each other
-                    // or, encountered a hostile then empty* then hostile
-                    break;
-                }
-                // Encountered first hostile
-                capture_index = temp_index as u8;
-            } else if capture_index != NO_CAPTURE {
-                // Empty square after capturing a hostile - valid landing
-                #[allow(clippy::cast_sign_loss)] // temp_index is 0..=63 here
-                {
-                    possible_move_indices[possible_move_count] = temp_index as u8;
-                }
-                possible_move_count += 1;
-            }
-
-            // Check for edge conditions BEFORE advancing
-            // This avoids redundant iteration
-            if DIRECTION == 1 && temp_index % 8 == 7 {
-                break; // At right edge, can't go further right
-            }
-            if DIRECTION == -1 && temp_index % 8 == 0 {
-                break; // At left edge, can't go further left
-            }
-
-            temp_index += DIRECTION;
-        }
-
-        if possible_move_count == 0 {
-            return;
-        }
-        // Note: possible_move_count > 0 implies capture_index != NO_CAPTURE
-        // (we only increment count after finding a hostile to capture)
-
-        let capture_index_mask = 1u64 << capture_index;
-
-        for &possible_move_index in &possible_move_indices[..possible_move_count] {
-            let dest_mask = 1u64 << possible_move_index;
-            *has_more_captures = true;
-
-            let capture_action = Action::new_capture_as_king::<TEAM_INDEX>(
-                src_mask,
-                dest_mask,
-                capture_index_mask,
-                self.state.kings,
-            );
-
-            // Apply action
-            self.apply_(&capture_action);
-
-            Self::generate_king_captures_at::<TEAM_INDEX, DIRECTION>(
-                self,
-                actions,
-                max_length,
-                dest_mask,
-                previous_action.combine(&capture_action),
-            );
-
-            // Undo action
-            self.apply_(&capture_action);
-        }
-    }
-
-    #[inline]
-    fn generate_moves<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>) {
-        let empty = self.state.empty();
-        self.generate_king_moves::<TEAM_INDEX>(actions, empty);
-        self.generate_pawn_moves::<TEAM_INDEX>(actions, empty);
-    }
-
-    #[inline]
-    fn generate_pawn_moves<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>, empty: u64) {
-        let mut friendly_pawns = self.friendly_pieces() & !self.state.kings;
-        while friendly_pawns != 0u64 {
-            let src_mask = friendly_pawns & friendly_pawns.wrapping_neg(); // get lowest set bit
-            let src_index: usize = src_mask.trailing_zeros() as usize;
-            let mut possible_dest_masks = if TEAM_INDEX == 0 {
-                WHITE_PAWN_MOVES[src_index] & empty
-            } else {
-                BLACK_PAWN_MOVES[src_index] & empty
-            };
-
-            while possible_dest_masks != 0u64 {
-                let dest_mask = possible_dest_masks & possible_dest_masks.wrapping_neg(); // get lowest set bit
-                actions.push(Action::new_move_as_pawn::<TEAM_INDEX>(src_mask, dest_mask));
-                possible_dest_masks ^= dest_mask; // clear lowest set bit
-            }
-
-            friendly_pawns ^= src_mask; // clear lowest set bit
-        }
-    }
-
-    /// Generate king moves using precomputed attack tables.
-    /// Gets all attack squares in one lookup, then iterates destinations.
-    #[inline]
-    fn generate_king_moves<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>, empty: u64) {
-        let occupied = !empty;
-        let mut friendly_kings = self.friendly_pieces() & self.state.kings;
-
-        while friendly_kings != 0u64 {
-            let src_mask = friendly_kings & friendly_kings.wrapping_neg();
-            let sq = src_mask.trailing_zeros() as usize;
-
-            // Get all attack squares using lookup table
-            let attacks = Self::king_attacks_lut(sq, occupied);
-            let mut moves = attacks & empty;
-
-            // Iterate through all destination squares
-            while moves != 0u64 {
-                let dest_mask = moves & moves.wrapping_neg();
-                actions.push(Action::new_move_as_king::<TEAM_INDEX>(src_mask, dest_mask));
-                moves ^= dest_mask;
-            }
-
-            friendly_kings ^= src_mask;
+    fn actions_into<const TEAM_INDEX: usize>(&self, actions: &mut Vec<Action>) {
+        actions.clear();
+        self.captures_into::<TEAM_INDEX>(actions);
+        if actions.is_empty() {
+            self.moves_into::<TEAM_INDEX>(actions);
         }
     }
 }
@@ -2675,6 +2385,51 @@ mod tests {
                     );
                 }
                 prev_dir = Some((dcol, drow));
+            }
+        }
+    }
+
+    #[test]
+    fn king_landing_on_square_of_captured_king_stays_king() {
+        // The black king can capture the C8 king and later land on C8 itself
+        use Square::*;
+        let board = Board::from_squares(
+            Team::Black,
+            &[C8, H8, A7, C4, D4, B3, H3, B2, C2, F2, G2, H2],
+            &[D1],
+            &[C8, H8, A7, D1],
+        );
+        let actions = board.actions();
+        assert!(actions.iter().any(|a| {
+            a.captured_pieces(Team::Black) & C8.to_mask() != 0
+                && a.destination(Team::Black, D1.to_mask()) == C8
+        }));
+        for action in actions {
+            let next = board.apply(&action).state;
+            assert_eq!(next.kings & !(next.pieces[0] | next.pieces[1]), 0);
+            assert_eq!(next.pieces[1] & next.kings, next.pieces[1]);
+        }
+    }
+
+    #[test]
+    fn count_and_generation_agree_in_random_games() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut scratch = Vec::new();
+        for _ in 0..200 {
+            let mut board = Board::new_default();
+            for _ in 0..150 {
+                let actions = board.actions();
+                assert_eq!(board.count_actions(&mut scratch), actions.len() as u64);
+                let is_capture = actions.first().is_some_and(|a| a.is_capture(board.turn));
+                assert_eq!(board.can_capture_any(), is_capture);
+                if actions.is_empty() {
+                    break;
+                }
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                board.apply_(&actions[(rng >> 33) as usize % actions.len()]);
+                board.swap_turn_();
             }
         }
     }

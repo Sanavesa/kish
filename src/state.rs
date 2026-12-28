@@ -171,7 +171,7 @@ impl State {
     /// This does NOT validate that pieces on the promotion row are kings.
     /// During multi-capture sequences, pawns can temporarily be on the promotion
     /// row before being promoted at the end of the sequence. The promotion logic
-    /// in `generate_pawn_captures_at` ensures pawns are promoted when sequences
+    /// in capture generation ensures pawns are promoted when sequences
     /// end on the promotion row.
     pub fn validate(&self) {
         debug_assert_eq!(

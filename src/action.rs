@@ -340,20 +340,6 @@ pub struct Action {
 }
 
 impl Action {
-    /// Empty action sentinel (zeroed state). Combining with this is identity.
-    pub(crate) const EMPTY: Self = Self {
-        delta: State::zeros(),
-    };
-
-    /// Returns true if this is an empty/sentinel action.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_empty(&self) -> bool {
-        // Use bitwise OR to combine all fields into single comparison
-        // This avoids branching from short-circuit evaluation
-        (self.delta.pieces[0] | self.delta.pieces[1] | self.delta.kings) == 0
-    }
-
     /// Creates a new action from high-level parameters.
     ///
     /// This is a convenience constructor that automatically determines whether
@@ -544,7 +530,7 @@ impl Action {
     /// Creates a new capture action for a pawn.
     /// Note: This does NOT handle promotion. Promotion should only occur at the
     /// end of a capture sequence, not during intermediate jumps. The caller
-    /// (`generate_pawn_captures_at`) is responsible for adding promotion when
+    /// is responsible for adding promotion when
     /// the sequence ends on the promotion row.
     #[inline]
     #[must_use]
@@ -633,21 +619,6 @@ impl Action {
         delta.kings = (src_mask ^ dest_mask) | (capture_mask & kings_mask);
 
         Self { delta }
-    }
-
-    /// Combines two actions in-place.
-    #[inline(always)]
-    pub(crate) fn combine_(&mut self, other: &Self) {
-        self.delta.apply_(&other.delta);
-    }
-
-    /// Returns the action after combining it with the other action.
-    #[inline(always)]
-    #[must_use]
-    pub(crate) fn combine(&self, action: &Self) -> Self {
-        let mut new_action = *self;
-        new_action.combine_(action);
-        new_action
     }
 
     /// Converts this Action to an `ActionPath`, reconstructing intermediate landing squares.
@@ -1084,6 +1055,15 @@ impl Action {
 mod tests {
     use super::*;
     use test_case::test_case;
+
+    impl Action {
+        /// Joins two consecutive captures of one piece into a single action.
+        fn combine(&self, next: &Self) -> Self {
+            Self {
+                delta: self.delta.apply(&next.delta),
+            }
+        }
+    }
 
     #[test]
     fn move_as_white_pawn() {
@@ -2003,11 +1983,6 @@ mod tests {
 
         // Kings should remove king at A5
         debug_assert_eq!(combined.delta.kings, Square::A5.to_mask());
-
-        // Test in-place
-        let mut combined_ = action1;
-        combined_.combine_(&action2);
-        debug_assert_eq!(combined_, combined);
     }
 
     // ActionNotation tests
@@ -2269,7 +2244,7 @@ mod tests {
             Square::B7.to_mask(),
             0,
         );
-        // Manually add promotion (as done in generate_pawn_captures_at)
+        // Manually add promotion (as done by capture generation)
         action.delta.kings ^= Square::B8.to_mask();
 
         let notation = action.to_detailed(Team::White, &original_state);
@@ -2690,19 +2665,5 @@ mod tests {
             0,
         );
         assert_eq!(action, expected);
-    }
-
-    #[test]
-    fn action_is_empty() {
-        // Empty sentinel action
-        assert!(Action::EMPTY.is_empty());
-
-        // Non-empty move action
-        let move_action = Action::new(Team::White, Square::D3, Square::D4, &[], 0);
-        assert!(!move_action.is_empty());
-
-        // Non-empty capture action
-        let capture_action = Action::new(Team::White, Square::D4, Square::D6, &[Square::D5], 0);
-        assert!(!capture_action.is_empty());
     }
 }

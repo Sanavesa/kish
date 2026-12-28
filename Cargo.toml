@@ -26,7 +26,6 @@ exclude = [
 ]
 
 [dependencies]
-rustc-hash = "2.1"
 rayon = "1.10"
 
 [dev-dependencies]

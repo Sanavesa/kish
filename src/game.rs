@@ -66,9 +66,7 @@
 //! A draw is declared after 100 consecutive plies (50 full moves) without any
 //! capture. This prevents indefinitely prolonged endgames.
 
-use rustc_hash::FxHashMap;
-
-use crate::{Action, Board, GameStatus, Team};
+use crate::{Action, Board, GameStatus, State, Team};
 
 /// Number of half-moves (plies) without a capture before a draw is declared.
 ///
@@ -79,23 +77,19 @@ const INSUFFICIENT_PROGRESS_THRESHOLD: u16 = 100;
 /// A full game with history tracking for proper draw detection.
 ///
 /// This struct wraps a [`Board`] and maintains:
-/// - A count of each position occurrence (for threefold repetition)
 /// - A counter of half-moves since last capture (for insufficient progress)
-/// - A history stack for undo functionality
+/// - A history stack for undo functionality and threefold repetition detection
 ///
-/// # Memory Usage
+/// # Repetition Detection
 ///
-/// The position history uses a `FxHashMap` which grows with unique positions.
-/// For typical games, this is negligible. For very long games or analysis,
-/// consider periodically clearing irrelevant history.
+/// Actions are XOR deltas, so an earlier position equals the current one exactly when
+/// all deltas played since then cancel out. Occurrences are therefore counted by walking
+/// the history backward, which keeps [`Game::make_move`] and [`Game::undo_move`] cheap.
+/// The walk stops at the last irreversible move (a capture or a forward pawn step).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Game {
     /// The current board state.
     board: Board,
-    /// Count of each position occurrence for threefold repetition detection.
-    /// Keyed by the exact position (pieces, kings and side to move), so distinct
-    /// positions can never share a count.
-    position_counts: FxHashMap<Board, u32>,
     /// Number of half-moves since last capture.
     /// A draw is declared at [`INSUFFICIENT_PROGRESS_THRESHOLD`] half-moves.
     halfmove_clock: u16,
@@ -111,17 +105,11 @@ impl Game {
     #[must_use]
     pub fn new() -> Self {
         let board = Board::new_default();
-        let mut game = Self {
+        Self {
             board,
-            position_counts: FxHashMap::with_capacity_and_hasher(
-                TYPICAL_GAME_LENGTH,
-                Default::default(),
-            ),
             halfmove_clock: 0,
             history: Vec::with_capacity(TYPICAL_GAME_LENGTH),
-        };
-        game.record_position();
-        game
+        }
     }
 
     /// Creates a game from an existing board position.
@@ -130,17 +118,11 @@ impl Game {
     /// as the first occurrence.
     #[must_use]
     pub fn from_board(board: Board) -> Self {
-        let mut game = Self {
+        Self {
             board,
-            position_counts: FxHashMap::with_capacity_and_hasher(
-                TYPICAL_GAME_LENGTH,
-                Default::default(),
-            ),
             halfmove_clock: 0,
             history: Vec::with_capacity(TYPICAL_GAME_LENGTH),
-        };
-        game.record_position();
-        game
+        }
     }
 
     /// Returns a reference to the current board.
@@ -212,9 +194,8 @@ impl Game {
     /// This method:
     /// 1. Applies the action to the board
     /// 2. Swaps the turn
-    /// 3. Records the new position for repetition detection
-    /// 4. Updates the halfmove clock (resets on capture)
-    /// 5. Pushes to history for undo support
+    /// 3. Updates the halfmove clock (resets on capture)
+    /// 4. Pushes to history for undo support and repetition detection
     #[inline]
     pub fn make_move(&mut self, action: &Action) {
         let is_capture = self.is_capture_action(action);
@@ -233,9 +214,6 @@ impl Game {
             self.halfmove_clock = self.halfmove_clock.saturating_add(1);
         }
 
-        // Record position for repetition detection
-        self.record_position();
-
         // Push to history
         self.history.push((*action, prev_halfmove, is_capture));
     }
@@ -246,9 +224,6 @@ impl Game {
     #[inline]
     pub fn undo_move(&mut self) -> bool {
         if let Some((action, prev_halfmove, _)) = self.history.pop() {
-            // Decrement position count before undoing
-            self.decrement_position_count();
-
             // Undo the turn swap
             self.board.swap_turn_();
 
@@ -268,16 +243,16 @@ impl Game {
     #[inline]
     #[must_use]
     pub fn is_threefold_repetition(&self) -> bool {
-        self.position_occurrence_count() >= 3
+        // Returning to a position takes at least 4 reversible plies (2 per side)
+        self.halfmove_clock >= 8 && self.count_occurrences(3) >= 3
     }
 
     /// Returns the number of times the current position has occurred
-    /// (capped at `u8::MAX`; the internal count is exact).
+    /// (capped at `u8::MAX`).
     #[inline]
     #[must_use]
     pub fn position_occurrence_count(&self) -> u8 {
-        let count = self.position_counts.get(&self.board).copied().unwrap_or(0);
-        u8::try_from(count).unwrap_or(u8::MAX)
+        u8::try_from(self.count_occurrences(u32::from(u8::MAX))).unwrap_or(u8::MAX)
     }
 
     /// Clears the position history and resets the halfmove clock.
@@ -285,10 +260,8 @@ impl Game {
     /// This is useful when starting a new game from a position
     /// where prior history should not count.
     pub fn clear_history(&mut self) {
-        self.position_counts.clear();
         self.history.clear();
         self.halfmove_clock = 0;
-        self.record_position();
     }
 
     /// Perft (performance test) - counts leaf nodes at a given depth.
@@ -311,19 +284,24 @@ impl Game {
     /// println!("Positions at depth 3: {}", nodes);
     /// ```
     pub fn perft(&mut self, depth: u64) -> u64 {
-        if depth == 0 {
-            return 1;
-        }
+        let mut buffers = vec![Vec::with_capacity(32); depth as usize];
+        self.perft_inner(&mut buffers)
+    }
 
-        let actions = self.actions();
+    /// Perft to a depth of `buffers.len()`, using one action buffer per ply.
+    fn perft_inner(&mut self, buffers: &mut [Vec<Action>]) -> u64 {
+        let Some((actions, rest)) = buffers.split_first_mut() else {
+            return 1;
+        };
+        self.board.actions_into(actions);
         if actions.is_empty() {
             return 1; // Terminal node counts as 1
         }
 
         let mut nodes = 0u64;
-        for action in &actions {
+        for action in actions.iter() {
             self.make_move(action);
-            nodes += self.perft(depth - 1);
+            nodes += self.perft_inner(rest);
             self.undo_move();
         }
         nodes
@@ -333,21 +311,29 @@ impl Game {
     // Private helpers
     // =========================================================================
 
-    /// Records the current position in the occurrence map.
+    /// Counts the occurrences of the current position, stopping at `limit`.
     #[inline]
-    fn record_position(&mut self) {
-        *self.position_counts.entry(self.board).or_insert(0) += 1;
-    }
-
-    /// Decrements the position count for the current position.
-    #[inline]
-    fn decrement_position_count(&mut self) {
-        if let Some(count) = self.position_counts.get_mut(&self.board) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.position_counts.remove(&self.board);
+    fn count_occurrences(&self, limit: u32) -> u32 {
+        let mut count = 1;
+        // Difference between the current position and the one being visited
+        let mut difference = State::zeros();
+        let mut same_turn = true;
+        for (action, _, was_capture) in self.history.iter().rev() {
+            // Captured pieces never return and pawns never step back, so positions before
+            // such a move cannot recur. A forward pawn step is the only move that toggles
+            // two vertically adjacent squares without touching the kings.
+            let moved = action.delta.pieces[0] | action.delta.pieces[1];
+            let is_pawn_step = action.delta.kings == 0 && moved & (moved >> 8) != 0;
+            if *was_capture || is_pawn_step || count >= limit {
+                break;
+            }
+            difference.apply_(&action.delta);
+            same_turn = !same_turn;
+            if same_turn && difference == State::zeros() {
+                count += 1;
             }
         }
+        count
     }
 
     /// Checks if an action is a capture (removes opponent pieces).

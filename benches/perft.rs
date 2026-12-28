@@ -5,8 +5,8 @@
 use std::hint::black_box;
 use std::time::Duration;
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use kish::{Board, Game, Square, Team};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use kish::{Board, Game, GameStatus, Square, Team};
 
 /// Benchmark perft at various depths from initial position.
 fn benchmark_perft(c: &mut Criterion) {
@@ -191,13 +191,80 @@ fn benchmark_board_ops(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark complete games, which unlike perft from the initial position also cover
+/// middlegames, king endgames and the draw rules.
+fn benchmark_full_games(c: &mut Criterion) {
+    let mut rng = 0x2545_F491_4F6C_DD1Du64;
+    let mut below = move |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 33) as usize % n
+    };
+
+    // Record random games once, so every run replays the same positions
+    let mut games = Vec::new();
+    let mut phases: [Vec<Board>; 3] = Default::default();
+    for _ in 0..200 {
+        let mut game = Game::new();
+        let mut moves = Vec::new();
+        while game.status() == GameStatus::InProgress {
+            let board = *game.board();
+            let pieces = (board.state.pieces[0] | board.state.pieces[1]).count_ones();
+            let phase = match pieces {
+                23.. => 0,
+                11..=22 => 1,
+                _ => 2,
+            };
+            phases[phase].push(board);
+            let actions = game.actions();
+            let action = actions[below(actions.len())];
+            game.make_move(&action);
+            moves.push(action);
+        }
+        games.push(moves);
+    }
+
+    let mut group = c.benchmark_group("Full Games");
+    let mut actions = Vec::with_capacity(64);
+
+    // Move generation, status check and make_move for every ply
+    group.bench_function("play_200_games", |b| {
+        b.iter(|| {
+            for moves in &games {
+                let mut game = Game::new();
+                for action in moves {
+                    black_box(game.status());
+                    game.board().actions_into(&mut actions);
+                    black_box(&actions);
+                    game.make_move(action);
+                }
+            }
+        });
+    });
+
+    for (name, boards) in ["opening", "middlegame", "endgame"].iter().zip(&phases) {
+        group.throughput(Throughput::Elements(boards.len() as u64));
+        group.bench_function(BenchmarkId::new("generate", name), |b| {
+            b.iter(|| {
+                for board in boards {
+                    board.actions_into(&mut actions);
+                    black_box(&actions);
+                }
+            });
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
         .sample_size(100)
         .warm_up_time(Duration::from_secs(3))
         .measurement_time(Duration::from_secs(10));
-    targets = benchmark_perft, benchmark_perft_scenarios, benchmark_action_generation, benchmark_board_ops
+    targets = benchmark_perft, benchmark_perft_scenarios, benchmark_full_games, benchmark_action_generation, benchmark_board_ops
 );
 
 criterion_main!(benches);
